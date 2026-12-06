@@ -1,0 +1,136 @@
+import Foundation
+
+enum WallStyle: String, Codable, CaseIterable, Identifiable {
+    case month, year, today
+    // 11-30 对标（Calendarly 154 版式）：3 → 7
+    case week, progress, free, bigDate
+    var id: String { rawValue }
+    var isPro: Bool { self != .month }
+}
+
+/// 11-30 对标（Calendarly、Calendar Wallpaper 都能换字体）
+enum WallFont: String, Codable, CaseIterable, Identifiable {
+    case standard, rounded, serif, mono, hand
+    var id: String { rawValue }
+}
+
+enum WallRange: String, Codable, CaseIterable, Identifiable {
+    case month, twoWeeks
+    var id: String { rawValue }
+}
+
+enum WallPosition: String, Codable, CaseIterable, Identifiable {
+    case upper, lower
+    var id: String { rawValue }
+}
+
+/// 壁纸底色：纯色几种 + 用户相册照片（照片单独存文件，不进口令）
+enum WallTint: String, Codable, CaseIterable, Identifiable {
+    case ink, forest, sand, slate
+    // 11-30 对标（Calendarly 15 种底色）：4 → 15
+    case navy, wine, olive, terracotta, sage, blush, lavender, mist, cream, mocha, charcoal
+    var id: String { rawValue }
+
+    /// 新增配色的底色；原 4 套保留手调的完整色板
+    var hex: String? {
+        switch self {
+        case .ink, .forest, .sand, .slate: return nil
+        case .navy: return "#1D3557"
+        case .wine: return "#6D2E46"
+        case .olive: return "#5B6236"
+        case .terracotta: return "#C8664A"
+        case .sage: return "#B7C4A8"
+        case .blush: return "#F2D4CC"
+        case .lavender: return "#D9D2E9"
+        case .mist: return "#DCE6EC"
+        case .cream: return "#F6EFDF"
+        case .mocha: return "#6F4E37"
+        case .charcoal: return "#2B2D31"
+        }
+    }
+}
+
+struct WallConfig: Codable, Equatable {
+    var style: WallStyle = .month
+    var range: WallRange = .month
+    var grayPast = true
+    var position: WallPosition = .upper
+    var tint: WallTint = .ink
+    var showEvents = false
+    var usePhoto = false
+    var textScale: Double = 1.0
+    // 11-30 加（可选字段，旧数据照读）
+    var font: WallFont?
+    /// 自定义底色 #RRGGBB；有值时代替 tint
+    var customHex: String?
+    /// 用照片做底时自动避开照片主体（Vision 显著性）
+    var avoidSubject: Bool?
+
+    /// 保留日程开关，其余高级设置只在有权益时用于自动出图。
+    func limitedToFree() -> WallConfig {
+        var config = WallConfig()
+        config.showEvents = showEvents
+        return config
+    }
+
+    var needsPro: Bool { self != limitedToFree() }
+}
+
+enum HexColor {
+    static func valid(_ text: String) -> Bool {
+        text.count == 7 && text.hasPrefix("#") && text.dropFirst().allSatisfy(\.isHexDigit)
+    }
+    static func rgb(_ text: String) -> (Double, Double, Double)? {
+        guard valid(text), let v = Int(text.dropFirst(), radix: 16) else { return nil }
+        return (Double((v >> 16) & 255) / 255, Double((v >> 8) & 255) / 255, Double(v & 255) / 255)
+    }
+    static func hex(r: Double, g: Double, b: Double) -> String {
+        func c(_ x: Double) -> Int { Int((min(1, max(0, x)) * 255).rounded()) }
+        return String(format: "#%02X%02X%02X", c(r), c(g), c(b))
+    }
+}
+
+/// 样式口令 CW1:<base64url>，只含样式字段，不含日程和照片
+enum StyleCode {
+    static let prefix = "CW1:"
+    static let maxLength = 400
+
+    private struct Payload: Codable {
+        var s: String; var r: String; var g: Bool; var p: String; var t: String; var x: Double
+        var f: String?; var c: String?
+    }
+
+    enum Failure: Error, Equatable { case empty, prefix, tooLong, corrupt }
+
+    static func encode(_ c: WallConfig) -> String {
+        let payload = Payload(s: c.style.rawValue, r: c.range.rawValue, g: c.grayPast,
+                              p: c.position.rawValue, t: c.tint.rawValue, x: c.textScale,
+                              f: c.font?.rawValue, c: c.customHex)
+        let data = (try? JSONEncoder().encode(payload)) ?? Data()
+        let b64 = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return prefix + b64
+    }
+
+    /// 只改样式字段，保留用户自己的照片和日程开关
+    static func decode(_ raw: String, into base: WallConfig) throws -> WallConfig {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw Failure.empty }
+        guard text.count <= maxLength else { throw Failure.tooLong }
+        guard let start = text.range(of: prefix) else { throw Failure.prefix }
+        var body = String(text[start.upperBound...]).split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+        body = body.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while body.count % 4 != 0 { body += "=" }
+        guard let data = Data(base64Encoded: body),
+              let p = try? JSONDecoder().decode(Payload.self, from: data),
+              let style = WallStyle(rawValue: p.s), let range = WallRange(rawValue: p.r),
+              let position = WallPosition(rawValue: p.p), let tint = WallTint(rawValue: p.t),
+              (0.8...1.4).contains(p.x) else { throw Failure.corrupt }
+        var c = base
+        c.style = style; c.range = range; c.grayPast = p.g; c.position = position; c.tint = tint; c.textScale = p.x
+        c.font = p.f.flatMap(WallFont.init(rawValue:))
+        c.customHex = p.c.flatMap { HexColor.valid($0) ? $0 : nil }
+        return c
+    }
+}
